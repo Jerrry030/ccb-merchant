@@ -213,7 +213,9 @@ Accept: application/json
 - `/bridge/v1/messages`、`/bridge/v1/messages/count_tokens`、`/bridge/v1/models`、`/bridge/v1/traffic` 仅接受实现中允许的方法、参数和目标。
 - 设备 bearer 与站点服务密钥不同。服务间转发使用本站上游密钥作为 `X-CCB-Access-Key`，不继续传播调用方的服务密钥。
 - 当前源码的原生请求头有限白名单包含 `X-Claude-Code-Sandy-Plover`（工具使用信息）与 `X-Claude-Code-Wiggly-Dove`（启用时的环境信息），按原值逐跳送到配置的直接提供方，最终由 Core 的原生元数据清理器处理。未提供的头不补造；`X-CCB-Wire-Order` 只保留实际转发的白名单头及其原顺序、大小写，不放开同前缀未知头、IDE 凭据、API Key 或 Cookie。
-- `409` + `claude_code_version_mismatch` 保留专用错误分类，并返回更新 ccb（ACCB 用户更新 ACCB）、退出后重启 Claude Code 的固定安全提示和 `X-Should-Retry: false`。所需版本仅从 Core 当前合同的完整固定安全句式中提取有界的三段数字版本，再重建提示，不硬编码 Merchant 所支持的 CLI 版本；句式不符时只返回通用升级提示，不回显提供方正文、账号标识或诊断。其他 HTTP 状态不能借该错误码进入此映射。三级转发保持同样语义，不自动重放。
+- 数据请求可携带 `X-Claude-Code-Request-Class` 和 `X-Claude-1p-Request-Class`。按原值逐跳转发这两个单值头。空值、重复头、逗号合并值或在控制请求中携带这些头，均在访问提供方前返回 400。附件预取和客户端 ATIS 不进入转发头或 `X-CCB-Wire-Order`。
+- 数据请求返回 404 且响应的 `type=error`、`error.type=not_found_error`、`error.details.error_code=thread_not_found` 同时成立时，商户保留这三个字段并重建固定文案 `Thread not found`。客户端可据此恢复会话。其他 404 沿用通用拒绝响应。商户不重放请求，不传递原始诊断或账号字段。
+- `409` + `claude_code_version_mismatch` 保留专用错误分类，并返回更新 ccb（ACCB 用户更新 ACCB）、退出后重启 Claude Code 的固定安全提示和 `X-Should-Retry: false`。仅从 Core 的完整固定句式中提取一个或两个三段数字版本，例如 `2.1.354 and 2.1.321`。版本由 Core 决定。句式不符时只返回通用升级提示，不回显提供方正文、账号标识或诊断。其他 HTTP 状态不能借该错误码进入此映射。三级转发保持同样语义，不自动重放。
 - 商户转发到配置的固定提供方，不开放任意 URL 代理。保留目标策略、体积限制、并发限制、超时和断线取消。
 - 成功模型响应可流式返回；请求失败不会触发自动重放。不能将“不记录正文”解释为服务运营者无法读取经过进程的内容。
 

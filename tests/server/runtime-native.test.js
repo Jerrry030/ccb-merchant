@@ -27,6 +27,11 @@ for(const scenario of ['5h','7d','7d_oi','overage','rate','grant','concurrency']
    const response=await fetch(f.config.publicOrigin+'/bridge/v1/messages',{method:'POST',headers:{Connection:'close',Authorization:'Bearer original-device-bearer-fixture','Content-Type':'application/json'},body:Buffer.concat(chunks),signal:AbortSignal.timeout(15000)});
    assert.equal(response.status,429);assert.equal(response.headers.get('x-should-retry'),'false');
    assert.equal(response.headers.get('anthropic-ratelimit-unified-secret'),null);
+   if (scenario==='5h') {
+    assert.equal(response.headers.get('anthropic-ratelimit-unified-representative-claim'),'five_hour');
+    assert.equal(response.headers.get('anthropic-ratelimit-unified-status'),'rejected');
+    assert.ok(Number(response.headers.get('anthropic-ratelimit-unified-reset'))>Date.now()/1000);
+   }
    res.writeHead(response.status,{...Object.fromEntries(response.headers),Connection:'close'});res.end(Buffer.from(await response.arrayBuffer()));
   }catch(error){res.writeHead(500);res.end(String(error));}
  });
@@ -45,7 +50,7 @@ for(const scenario of ['5h','7d','7d_oi','overage','rate','grant','concurrency']
  assert.doesNotMatch(output,/PRIVATE|Core rejected/);
  if(['5h','7d','7d_oi','overage'].includes(scenario)){
   assert.doesNotMatch(output,/temporarily limiting requests/);assert.match(output,/limit|credits/i);
-  if(scenario==='5h')assert.match(output,/session limit.*resets/);
+  if(scenario==='5h')assert.match(output,/5-hour limit.*resets/);
   if(scenario==='7d')assert.match(output,/weekly limit.*resets/);
  }else{
   assert.match(output,/temporarily limiting requests/);

@@ -14,6 +14,7 @@ const routes = new Map([
   ['GET /bridge/v1/models','data'],['POST /bridge/v1/traffic','data'],
   ['GET /bridge/v1/code','code-release'],['GET /bridge/v1/code/download','code-download'],
 ]);
+const requestClassHeaders = ['x-claude-code-request-class','x-claude-1p-request-class'];
 const runtimeHeaders = [
   'authorization','content-type','accept','anthropic-version','anthropic-beta','user-agent',
   'x-ccb-binding','x-ccb-selection-version','x-ccb-timezone','x-ccb-region','x-ccb-target','x-ccb-method',
@@ -22,7 +23,11 @@ const runtimeHeaders = [
   'x-claude-code-session-id','x-claude-code-parent-session-id',
   // Core owns native metadata sanitization; only these explicit fields reach it.
   'x-claude-code-sandy-plover','x-claude-code-wiggly-dove',
+  ...requestClassHeaders,
 ];
+// Extract only the bounded release numbers from the exact Core upgrade guidance.
+const releaseNumber = /(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}/.source;
+const servedVersions = new RegExp(String.raw`^This gateway serves Claude Code (${releaseNumber}(?: and ${releaseNumber})?); update ccb \(with ACCB, update ACCB\), then quit Claude Code and start it again$`);
 const deviceSchema = { id:'string', name:'string', platform:'string', state:'string', expires_at:'string', owner_user_id:'string', service_name:'string', current_grant_id:'string', account_name:'string', selection_version:'number', pairing_pending:'boolean' };
 const accountSchema = { account_lease_id:'string', plan:'string', state:'string', shared:'boolean', quota:{status:'string',updated_at:'string',windows:[{key:'string',label:'string',used_percent:'number',resets_at:'string',reset:'boolean'}]}, id:'string', grant_id:'string', name:'string', status:'string', expires_at:'string', available:'boolean', reason:'string', revision:'number', surfaces:['string'], selected:'boolean', usage:{ five_hour:{ utilization:'number', resets_at:'string' }, seven_day:{ utilization:'number', resets_at:'string' } } };
 const controlSchema = { ...deviceSchema, conditional_selection:'boolean', ok:'boolean', code:'string', interval:'number', verification_path:'string', device:deviceSchema, account:accountSchema, accounts:[accountSchema], binding:'string', device_id:'string', os:'string', arch:'string', subscription_type:'string', rate_limit_tier:'string', traffic:{ version:'number', timezone:'string', region:'string', domains:['string'] } };
@@ -71,6 +76,12 @@ export async function proxyRuntime(req, res, integration, store, url, access, de
   try {
     const headers = { 'x-ccb-access-key':config.upstreamKey, 'accept-encoding':'identity' };
     for (const key of runtimeHeaders) if (typeof req.headers[key] === 'string') headers[key] = req.headers[key];
+    for (const name of requestClassHeaders) {
+      if (headers[name] === undefined) continue;
+      if (kind !== 'data' || !headers[name] || headers[name].includes(',') || req.headersDistinct[name]?.length !== 1) {
+        throw new HttpError(400,'invalid_request_class','Invalid Claude request class.');
+      }
+    }
     if(kind==='code-download'&&req.headers.range) headers.range=req.headers.range;
     // Wire order may contain credential/header names; only advertise headers actually forwarded.
     if (req.headers['x-ccb-wire-order']) headers['x-ccb-wire-order'] = req.headers['x-ccb-wire-order'].split(',').map(s=>s.trim()).filter(s=>runtimeHeaders.includes(s.toLowerCase())&&Object.hasOwn(headers,s.toLowerCase())).join(',');
@@ -91,13 +102,16 @@ export async function proxyRuntime(req, res, integration, store, url, access, de
       // Header latency must not grant an unbounded or oversized error body.
       const errorTimer=setTimeout(()=>controller.abort(),Math.min(config.upstreamTimeoutMs,5000));errorTimer.unref();
       let failure;try{failure=await readUpstreamJSON(upstream,64*1024);}catch{}finally{clearTimeout(errorTimer);}
+      // Preserve the recovery signal without copying provider diagnostics or replaying the request.
+      if (kind === 'data' && upstream.status === 404 && failure?.type === 'error' &&
+          failure.error?.type === 'not_found_error' && failure.error.details?.error_code === 'thread_not_found') {
+        respond(res,404,{type:'error',error:{type:'not_found_error',message:'Thread not found',details:{error_code:'thread_not_found'}}});
+        return;
+      }
       const code=failure?.code??failure?.error?.code??failure?.error?.type;
       const versionMismatch=code==='claude_code_version_mismatch'&&upstream.status===409;
-      // The current Core contract carries the required release in this fixed safe
-      // sentence, not a structured version field. Extract only its bounded numeric
-      // version; never echo provider diagnostics or pin Merchant to a CLI release.
       const requiredVersion=versionMismatch&&typeof failure?.error?.message==='string'
-        ? /^This gateway serves Claude Code ((?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})); update ccb \(with ACCB, update ACCB\), then quit Claude Code and start it again$/.exec(failure.error.message)?.[1] : undefined;
+        ? servedVersions.exec(failure.error.message)?.[1] : undefined;
       const safe={
         account_device_limit:[409,'每个账号最多绑定 1 台设备，请先撤销旧设备。'],
         account_selection_changed:[409,'账号已变化，请重新启动客户端。'],
@@ -110,7 +124,7 @@ export async function proxyRuntime(req, res, integration, store, url, access, de
         rate_limit_error:[429,'Upstream request rate or usage limit reached; follow the returned limit and retry information.'],
         grant_usage_limit_exceeded:[429,'CCB authorization usage limit reached; wait for the usage window to reset or choose another authorized account.'],
       };
-      if(Object.hasOwn(safe,code)&&safe[code][0]===upstream.status){
+      if(typeof code==='string'&&Object.hasOwn(safe,code)&&safe[code][0]===upstream.status){
         if(versionMismatch)res.setHeader('X-Should-Retry','false');
         respond(res,upstream.status,{type:'error',error:{type:code==='grant_usage_limit_exceeded'?'rate_limit_error':code,code,message:safe[code][1]}});
         return;

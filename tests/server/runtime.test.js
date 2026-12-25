@@ -86,7 +86,7 @@ test('Claude Code native metadata and wire order reach Core through the finite M
  assert.equal(sent['x-ccb-wire-order'],'Content-Type','absent optional metadata is neither manufactured nor advertised');
 });
 
-for(const version of ['2.1.321','2.2.7'])test('Claude Code version mismatch keeps the required version and upgrade guidance: '+version,async t=>{
+for(const version of ['2.1.321','2.2.7','2.1.354 and 2.1.321'])test('Claude Code version mismatch keeps the required version and upgrade guidance: '+version,async t=>{
  const message='This gateway serves Claude Code '+version+'; update ccb (with ACCB, update ACCB), then quit Claude Code and start it again';
  const f=await fixture(t,{onCore:({url,res,json})=>{
   if(!['/bridge/v1/messages','/bridge/v1/messages/count_tokens','/bridge/v1/traffic'].includes(url.pathname))return;
@@ -116,6 +116,8 @@ test('version mismatch rebuilds safe guidance for malformed diagnostics and neve
   'This gateway serves Claude Code 2.1.321; '+guidance+' PRIVATE_DIAGNOSTIC',
   'This gateway serves Claude Code 2.1.321; '+guidance+'\nPRIVATE_DIAGNOSTIC',
   'This gateway serves Claude Code 2.1.321-private; '+guidance,
+  'This gateway serves Claude Code 2.1.354 and PRIVATE_DIAGNOSTIC; '+guidance,
+  'This gateway serves Claude Code 2.1.354 and 2.1.321 and 2.1.295; '+guidance,
   'This gateway serves Claude Code 9999999.1.321; '+guidance,
   'This gateway serves Claude Code 02.1.321; '+guidance,
  ];
@@ -394,4 +396,61 @@ for(const status of [409,503])test('conditional selection failures keep authorit
  const r=await f.request('POST','/bridge/v1/device/account',{grant_id:'candidate',expected_selection_version:1},native);
  assert.equal(r.status,status);assert.equal(r.data.error.code,status===409?'device_stale':'runtime_rejected');assert.equal(r.raw.includes('PRIVATE'),false);
  assert.equal(f.state.requests.filter(row=>row.path==='/bridge/v1/device/account').length,1);
+});
+
+for (const [status, type, detail, recover] of [
+  [404,'not_found_error','thread_not_found',true],
+  [409,'not_found_error','thread_not_found',false],
+  [404,'not_found_error','unknown',false],
+  [404,'other','thread_not_found',false],
+]) test('runtime thread recovery '+status+' '+type+' '+detail,async t=>{
+  const f=await fixture(t,{onCore:({url,json})=>{
+    if(url.pathname!=='/bridge/v1/traffic')return;
+    json({type:'error',error:{type,message:'PRIVATE',details:{error_code:detail,account:'PRIVATE'}}},status);
+    return true;
+  }});
+  const r=await f.request('POST','/bridge/v1/traffic',{stream:true},{native:true,headers:{...native.headers,'X-CCB-Target':'https://api.anthropic.com/v1/messages/threads/msg_test/messages','X-CCB-Method':'POST'}});
+  assert.equal(r.status,status);
+  assert.doesNotMatch(r.raw,/PRIVATE/);
+  if(recover)assert.deepEqual(r.data.error,{type:'not_found_error',message:'Thread not found',details:{error_code:'thread_not_found'}});
+  else assert.equal(r.data.error.code,'runtime_rejected');
+  assert.equal(f.state.requests.filter(row=>row.path==='/bridge/v1/traffic').length,1);
+});
+
+test('354 startup classes reach Core and version refusal stays actionable',async t=>{
+  const f=await fixture(t,{onCore:({url,json})=>{
+    if(url.pathname!=='/bridge/v1/messages')return;
+    json({type:'error',error:{code:'claude_code_version_mismatch',message:'This gateway serves Claude Code 2.1.354 and 2.1.321; update ccb (with ACCB, update ACCB), then quit Claude Code and start it again',account:'PRIVATE'}},409);
+    return true;
+  }});
+  const headers={...native.headers,'x-claude-code-request-class':'auxiliary','x-claude-1p-request-class':'summary-extraction',
+    'x-cc-atis-current':'PRIVATE','x-anthropic-attachment-prefetch':'PRIVATE','x-ccb-wire-order':'X-Claude-Code-Request-Class,X-CC-Atis-Current,X-App'};
+  const r=await f.request('POST','/bridge/v1/messages',{max_tokens:1},{native:true,headers});
+  assert.equal(r.status,409);
+  assert.equal(r.data.error.code,'claude_code_version_mismatch');
+  assert.match(r.data.error.message,/2\.1\.354 and 2\.1\.321.*update ccb.*ACCB/);
+  assert.doesNotMatch(r.raw,/PRIVATE/);
+  assert.equal(r.headers.get('x-should-retry'),'false');
+  const sent=f.state.requests.at(-1).headers;
+  assert.equal(sent['x-claude-code-request-class'],'auxiliary');
+  assert.equal(sent['x-claude-1p-request-class'],'summary-extraction');
+  assert.equal(sent['x-ccb-wire-order'],'X-Claude-Code-Request-Class');
+  assert.equal(sent['x-cc-atis-current'],undefined);
+  assert.equal(sent['x-anthropic-attachment-prefetch'],undefined);
+  assert.equal(f.state.requests.filter(row=>row.path==='/bridge/v1/messages').length,1);
+});
+
+test('invalid request classes and classes on control requests stop before forwarding', async t => {
+  const f = await fixture(t);
+  const before = f.state.requests.length;
+  for (const name of ['X-Claude-Code-Request-Class', 'X-Claude-1p-Request-Class']) {
+    for (const value of ['', 'main, auxiliary', ['main', 'main']]) {
+      const res = await f.request('POST', '/bridge/v1/messages', {}, { ...native, headers: { ...native.headers, [name]: value } });
+      assert.equal(res.status, 400);
+      assert.equal(res.data.error.code, 'invalid_request_class');
+    }
+    const control = await f.request('GET', '/bridge/v1/device/status', undefined, { ...native, headers: { ...native.headers, [name]: 'main' } });
+    assert.equal(control.status, 400);
+  }
+  assert.equal(f.state.requests.length, before);
 });

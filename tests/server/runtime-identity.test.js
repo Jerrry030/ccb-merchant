@@ -203,7 +203,7 @@ test('the installed CCB binary reads the Merchant local username through the rea
   assert.ok(isAbsolute(process.env.CCB_RUNTIME_TEST_BINARY), 'the optional native test requires an explicit executable path');
   const { f, control, users } = await identityFixture(t);
   control.device.current_grant_id = 'grant-1';
-  const home = join(f.root, 'isolated-ccb-home'); await mkdir(home);
+  const home = join(f.root, 'isolated-ccb-home'); await mkdir(home, { mode: 0o700 });
   const token = 'b'.repeat(64);
   const report = await new Promise((resolve, reject) => execFile(process.env.CCB_RUNTIME_TEST_BINARY, ['status', '--json'], {
     cwd: home, windowsHide: true, timeout: 20000, encoding: 'utf8', maxBuffer: 1024 * 1024,
