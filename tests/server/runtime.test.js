@@ -437,7 +437,20 @@ test('354 startup classes reach Core and version refusal stays actionable',async
   assert.equal(sent['x-ccb-wire-order'],'X-Claude-Code-Request-Class');
   assert.equal(sent['x-cc-atis-current'],undefined);
   assert.equal(sent['x-anthropic-attachment-prefetch'],undefined);
-  headers['x-claude-code-request-class']='main, auxiliary';
-  assert.equal((await f.request('POST','/bridge/v1/messages',{},{native:true,headers})).status,400);
   assert.equal(f.state.requests.filter(row=>row.path==='/bridge/v1/messages').length,1);
+});
+
+test('invalid request classes and classes on control requests stop before forwarding', async t => {
+  const f = await fixture(t);
+  const before = f.state.requests.length;
+  for (const name of ['X-Claude-Code-Request-Class', 'X-Claude-1p-Request-Class']) {
+    for (const value of ['', 'main, auxiliary', ['main', 'main']]) {
+      const res = await f.request('POST', '/bridge/v1/messages', {}, { ...native, headers: { ...native.headers, [name]: value } });
+      assert.equal(res.status, 400);
+      assert.equal(res.data.error.code, 'invalid_request_class');
+    }
+    const control = await f.request('GET', '/bridge/v1/device/status', undefined, { ...native, headers: { ...native.headers, [name]: 'main' } });
+    assert.equal(control.status, 400);
+  }
+  assert.equal(f.state.requests.length, before);
 });

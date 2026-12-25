@@ -22,7 +22,7 @@ async function multiHop(t, { streaming = false, limits = false, conditional = tr
       if (!url.pathname.startsWith('/bridge/v1/')) return false;
       assert.equal(req.headers['x-ccb-access-key'], upstreamKey);
       if(provider.runtimeError&&['/bridge/v1/messages','/bridge/v1/messages/count_tokens','/bridge/v1/traffic'].includes(url.pathname)){
-        res.setHeader('X-Should-Retry','false');json(provider.runtimeError,409);return true;
+        res.setHeader('X-Should-Retry','false');json(provider.runtimeError.body,provider.runtimeError.status);return true;
       }
       if(url.pathname==='/bridge/v1/code') {
         json({version:'0.1.0-bridge.1',os:'windows',arch:'amd64',size:12,sha256:createHash('sha256').update('PK-MULTIHOP!').digest('hex'),private_path:'/provider/private'});
@@ -257,10 +257,42 @@ test('quota errors and retry controls survive three Merchant privacy boundaries 
  }
 });
 
-test('native metadata and version upgrade guidance survive all three Merchant hops without replay', { timeout:20000 },async t=>{
+test('354 request classes and the safe thread recovery signal survive three hops without replay', {timeout:20000}, async t => {
+  const { first, leaf, nodes, native, provider } = await multiHop(t);
+  const route = '/bridge/v1/traffic';
+  const target = 'https://api.anthropic.com/v1/messages/threads/msg_missing/messages';
+  const payload = { thread: { type: 'continue', previous_message_id: 'msg_missing' } };
+  provider.runtimeError = { status: 404, body: { type: 'error', error: {
+    type: 'not_found_error', message: 'PRIVATE_DIAGNOSTIC',
+    details: { error_code: 'thread_not_found', account: 'PRIVATE_ACCOUNT' },
+  }, request_id: 'PRIVATE_REQUEST' } };
+  const result = await leaf.f.request('POST', route, payload, { native: true, headers: {
+    ...native.headers, 'User-Agent': 'claude-cli/2.1.354 (external, cli)',
+    'X-CCB-Target': target, 'X-CCB-Method': 'POST',
+    'X-Claude-Code-Request-Class': 'auxiliary', 'X-Claude-1p-Request-Class': 'summary-extraction',
+    'X-CC-ATIS-Current': 'PRIVATE_STATE',
+    'X-CCB-Wire-Order': 'X-Claude-1p-Request-Class,X-CC-ATIS-Current,X-Claude-Code-Request-Class',
+  }});
+  assert.equal(result.status, 404);
+  assert.deepEqual(result.data, { type: 'error', error: {
+    type: 'not_found_error', message: 'Thread not found', details: { error_code: 'thread_not_found' },
+  }});
+  for (const history of [...nodes.map(n => n.received), first.state.requests]) {
+    assert.equal(history.filter(row => row.path === route).length, 1);
+  }
+  const sent = first.state.requests.find(row => row.path === route);
+  assert.deepEqual(sent.body, payload);
+  assert.equal(sent.headers['x-ccb-target'], target);
+  assert.equal(sent.headers['x-claude-code-request-class'], 'auxiliary');
+  assert.equal(sent.headers['x-claude-1p-request-class'], 'summary-extraction');
+  assert.equal(sent.headers['x-cc-atis-current'], undefined);
+  assert.equal(sent.headers['x-ccb-wire-order'], 'X-Claude-1p-Request-Class,X-Claude-Code-Request-Class');
+});
+
+for (const versions of ['2.1.321', '2.1.354 and 2.1.321']) test('native metadata and version upgrade guidance survive all three Merchant hops without replay: '+versions, { timeout:20000 },async t=>{
  const {first,leaf,nodes,native,provider}=await multiHop(t);
- const message='This gateway serves Claude Code 2.1.321; update ccb (with ACCB, update ACCB), then quit Claude Code and start it again';
- provider.runtimeError={type:'error',error:{type:'claude_code_version_mismatch',code:'claude_code_version_mismatch',message,details:{account:'PRIVATE_PROVIDER_ACCOUNT'}}};
+ const message='This gateway serves Claude Code '+versions+'; update ccb (with ACCB, update ACCB), then quit Claude Code and start it again';
+ provider.runtimeError={status:409,body:{type:'error',error:{type:'claude_code_version_mismatch',code:'claude_code_version_mismatch',message,details:{account:'PRIVATE_PROVIDER_ACCOUNT'}}}};
  const tools='[{"name":"mcp__echo__ping","mcp":true}]',environment='v=1, ob="2.1.321", bf=vt, vd=yq, zx=fz';
  for(const route of ['/bridge/v1/messages','/bridge/v1/messages/count_tokens','/bridge/v1/traffic']){
   const result=await leaf.f.request('POST',route,{}, {native:true,headers:{...native.headers,
