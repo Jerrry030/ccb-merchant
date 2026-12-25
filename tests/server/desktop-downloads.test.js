@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { desktopTargets, parseDesktopRelease } from '../../public/desktop-releases.js';
 const catalog = () => ({ product: 'ACCB', version: '0.1.1', source_commit: 'a'.repeat(40), files: desktopTargets.map(target => ({ target: target.id, name: 'Anthropic-ccb-0.1.1-' + target.suffix, size: 1234, sha256: 'b'.repeat(64) })) });
 test('ACCB downloads use finite system choices and same-origin versioned paths', () => {
@@ -26,4 +30,41 @@ test('published catalog and supported release targets exclude the withdrawn Wind
   const retired = catalog();
   retired.files = [{ target: 'win-x64', name: 'Anthropic-ccb-0.1.1-win-x64.zip', size: 1234, sha256: 'b'.repeat(64) }];
   assert.throws(() => parseDesktopRelease(retired), /Invalid ACCB artifact/);
+});
+
+test('ACCB catalog is replaced only when all four artifacts match the updater release', t => {
+  const root = mkdtempSync(join(tmpdir(), 'accb-catalog-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+  for (const name of ['scripts/prepare-desktop-release.mjs', 'public/desktop-releases.js']) {
+    mkdirSync(join(root, name.split('/')[0]));
+    copyFileSync(new URL('../../' + name, import.meta.url), join(root, name));
+  }
+  const output = join(root, 'public/accb-releases.json');
+  const targets = [['win32', 'x64', 'nsis'], ['darwin', 'arm64', 'zip'], ['darwin', 'x64', 'zip'], ['linux', 'x64', 'zip']];
+  const artifacts = desktopTargets.map(({ suffix }, i) => {
+    const [platform, arch, kind] = targets[i];
+    const bytes = Buffer.from('test-' + suffix);
+    writeFileSync(join(root, 'Anthropic-ccb-0.1.8-' + suffix), bytes);
+    return { platform, arch, kind, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  });
+  const feed = { format: 1, version: '0.1.8', claudeVersion: '2.1.354', artifacts };
+  writeFileSync(output, 'previous');
+  for (const change of [
+    { claudeVersion: '2.1.321' }, { version: '0.1.7' }, { artifacts: artifacts.slice(1) },
+    { artifacts: [...artifacts, artifacts[0]] }, { artifacts: [{ ...artifacts[0], kind: 'zip' }, ...artifacts.slice(1)] },
+    { artifacts: [...artifacts.slice(0, 3), { ...artifacts[3], sha256: '0'.repeat(64) }] }, null,
+  ]) {
+    writeFileSync(join(root, 'release.json'), JSON.stringify({ ...feed, ...change }));
+    const result = spawnSync(process.execPath, ['scripts/prepare-desktop-release.mjs', '.', 'release.json', 'a'.repeat(40)], { cwd: root });
+    if (change) {
+      assert.notEqual(result.status, 0);
+      assert.equal(readFileSync(output, 'utf8'), 'previous');
+    } else {
+      assert.equal(result.status, 0, result.stderr.toString());
+      const parsed = parseDesktopRelease(JSON.parse(readFileSync(output, 'utf8')));
+      assert.equal(parsed.version, feed.version);
+      assert.deepEqual(parsed.files.map(file => file.sha256), artifacts.map(file => file.sha256));
+    }
+  }
 });
